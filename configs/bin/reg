@@ -2009,8 +2009,21 @@ def send_when_idle(req: dict, path: str, text: str, until: float, question: bool
             continue
         if typed:
             req["sent_size"] = size(conv)          # what the compaction is looked for past
-            pane_enter(req["pane"])
-            return ""
+            # 20.11 22:48 (ops e4820566): one Enter was swallowed on a loaded box; the 1,360-char /compact sat in the
+            # input box until Erik pressed Enter himself. So check that Enter was TAKEN (box no longer holds the text,
+            # a turn started, or the transcript grew) and press it again, at most 3 times.
+            for attempt in range(1, 4):
+                pane_enter(req["pane"])
+                t0 = time.time()
+                while time.time() - t0 < 8:
+                    time.sleep(1)
+                    sc = pane_screen(req["pane"])
+                    if not box_holds(sc, text) or turn_running(sc) or size(conv) > req["sent_size"]:
+                        if attempt > 1:
+                            log_compact(req["id"], event="enter taken", attempt=attempt)
+                        return ""
+                log_compact(req["id"], event="enter not taken", attempt=attempt)
+            return "unsent"
         asking = asks_erik(conv) if question else ""
         if asking:
             if said != "asking":
