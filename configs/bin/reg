@@ -1984,6 +1984,7 @@ def send_when_idle(req: dict, path: str, text: str, until: float, question: bool
     nothing is typed while the last message asks Erik something, and a compaction that happens meanwhile (Claude
     Code's own, at its limit) ends the wait: 'overtaken'."""
     sid, pid, said, typed, looked = req["id"], int(req["pid"]), "", False, 0.0
+    seen, typed_at = False, 0.0      # 21.11: the box is read before the TUI redraws; only a text SEEN then lost is "cleared"
     conv = transcript(sid)
     while time.time() < until:
         if load_json(path, {}).get("state") not in ("scheduled", "compacted"):
@@ -2002,8 +2003,19 @@ def send_when_idle(req: dict, path: str, text: str, until: float, question: bool
             fresh = time.time() - os.path.getmtime(conv) < 3       # a running turn writes; an idle one does not
         except OSError:
             fresh = False
-        if typed and not box_holds(screen, text):
-            return "cleared"
+        if typed:
+            if box_holds(screen, text):
+                seen = True
+            elif seen:
+                return "cleared"
+            elif time.time() - typed_at < 10 or input_empty(screen):
+                # 21.11 22:3x (Erik twice: "it was stuck"): reg read the box 1.4 s after typing, before the redraw,
+                # took the missing text for a cleared box and never pressed Enter. Wait for the redraw; an empty
+                # box after 10 s really was cleared.
+                if time.time() - typed_at >= 10:
+                    return "cleared"
+                time.sleep(1)
+                continue
         if turn_running(screen) or fresh:
             time.sleep(2)
             continue
@@ -2040,7 +2052,7 @@ def send_when_idle(req: dict, path: str, text: str, until: float, question: bool
             continue
         ticket(sid, text)
         pane_type(req["pane"], text)
-        typed = True
+        typed, typed_at = True, time.time()
     if typed:
         return "unsent"
     return "skipped: waiting on operator" if said == "asking" else "expired"
