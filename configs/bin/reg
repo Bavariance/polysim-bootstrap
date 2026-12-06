@@ -1178,9 +1178,12 @@ def adopt(req: dict) -> None:
     there, while Enter would run the old command again. A pane that ran claude from a shell is back at it."""
     a = req["adopt"]
     session, pane, server = a["zellij"], a["pane"], a.get("server", 0)
+    # 06.12: from cron or a Claude Bash tool XDG_RUNTIME_DIR is unset, so a bare `zellij -s` looked in the wrong
+    # socket dir and the typed command went nowhere: use the socket dir read off the server's command line.
+    sd = a.get("socket_dir", "")
     if a.get("direct"):
         time.sleep(3)
-        zellij(session, "write", "-p", pane, "27")
+        zellij(session, "write", "-p", pane, "27", socket_dir=sd)
     for _ in range(20):
         if pane_shell(server, session, pane):
             break
@@ -1193,9 +1196,126 @@ def adopt(req: dict) -> None:
     cmd = (f"cd {shlex.quote(req['cwd'])} && reg run --id {req['id']}"
            + (f" --name {shlex.quote(req['name'])}" if req.get("name") else "")
            + " -- " + " ".join(shlex.quote(f) for f in req.get("flags") or []))
-    zellij(session, "write-chars", "-p", pane, cmd)
-    zellij(session, "write", "-p", pane, "13")
-    log_restart(req["id"], event="adopted", zellij=session, pane=pane, command=cmd)
+    zellij(session, "write-chars", "-p", pane, cmd, socket_dir=sd)
+    zellij(session, "write", "-p", pane, "13", socket_dir=sd)
+    # verify: the supervisor must appear in that pane within 20 s, else retry the Enter once and log a failure
+    for attempt in range(2):
+        for _ in range(20):
+            time.sleep(1)
+            if any(re.search(r"\breg run --id " + req["id"], " ".join(argv(c))) for c in children(pane_shell(server, session, pane) or 0)):
+                log_restart(req["id"], event="adopted", zellij=session, pane=pane, command=cmd, socket_dir=sd)
+                return
+        if attempt == 0:
+            zellij(session, "write", "-p", pane, "13", socket_dir=sd)
+    log_restart(req["id"], event="adopt failed", note=f"typed into Zellij {session} pane {pane} (socket dir {sd or '-'}) "
+                "but no reg run appeared within 40 s. Resume by hand: reg run --id " + req["id"])
+
+
+ACCOUNTS = {"ultra": os.path.join(HOME, ".claude"), "max5": os.path.join(HOME, ".claude-max5")}
+
+
+def account_path(sid: str) -> str:
+    return os.path.join(RESTARTS, f"{sid}.account")
+
+
+def account_override(sid: str) -> str:
+    """The config dir `reg account` pinned this conversation to, or "" (then the supervisor's own environment)."""
+    try:
+        v = read(account_path(sid)).strip()
+    except OSError:
+        return ""
+    return ACCOUNTS.get(v, v if os.path.isdir(v) else "")
+
+
+def cmd_account(args: list) -> None:
+    """reg account NAME ultra|max5 --reason TEXT [--force]: move a live session to another Claude subscription.
+    Same mechanism as `reg restart` (wait until idle, SIGTERM, the reg run supervisor starts it again with a first
+    prompt), plus an account pin the supervisor reads at every start. A session not yet under reg run is adopted into
+    it in its Zellij pane. No keystrokes go into a running Claude, so no exit dialog can block it (06.12: the
+    keystroke switch hung on "Background work is running")."""
+    pos = [a for a in args if not a.startswith("--")]
+    if "--reason" in args:
+        r = args[args.index("--reason") + 1]
+        pos = [a for a in pos if a != r]
+    if len(pos) != 2 or pos[1] not in ACCOUNTS:
+        print("usage: reg account NAME ultra|max5 --reason TEXT [--force] [--status]", file=sys.stderr)
+        sys.exit(2)
+    query, acct = pos
+    reason = args[args.index("--reason") + 1] if "--reason" in args else ""
+    reg_, _note = view()
+    hits, _ = find(reg_, query)
+    live = [e for e in hits if e.get("state") == "live"]
+    if len(live) != 1:
+        print(f"reg account: {query!r} names {len(live)} live sessions; need exactly one", file=sys.stderr)
+        sys.exit(2)
+    e = live[0]
+    sid, pid = e.get("id", ""), int(e.get("pid") or 0)
+    own = load_json(session_path(pid), {}) or {}
+    if own.get("sessionId") != sid:
+        print(f"reg account: no session file for pid {pid} with id {sid}", file=sys.stderr)
+        sys.exit(2)
+    target, cur = ACCOUNTS[acct], os.path.dirname(os.path.dirname(session_path(pid)))
+    path = request_path(sid)
+    req = load_json(path, {})
+    if "--status" in args:
+        print(json.dumps({"current_config_dir": cur, "pinned": account_override(sid), "request": req}, indent=1))
+        return
+    if os.path.realpath(cur) == os.path.realpath(target):
+        print(f"reg account: {e.get('handle')} already runs on {acct} ({cur})")
+        return
+    if req.get("state") == "scheduled":
+        print(f"reg account: a restart request is already scheduled ({req.get('reason')}); --cancel it first via "
+              f"reg restart --cancel from that session, or wait", file=sys.stderr)
+        sys.exit(1)
+    if not reason:
+        print("reg account: give a --reason", file=sys.stderr)
+        sys.exit(2)
+    # A config dir that never trusted this folder starts with "Is this a project you trust?" and the cursor on
+    # "No, exit": nobody would answer it headless. Refuse instead of stranding the session.
+    try:
+        cj = json.load(open(os.path.join(target, ".claude.json") if acct != "ultra" else os.path.join(HOME, ".claude.json")))
+        trusted = {k for k, v in (cj.get("projects") or {}).items() if isinstance(v, dict) and v.get("hasTrustDialogAccepted")}
+    except (OSError, ValueError):
+        trusted = set()
+    d, ok = own.get("cwd", ""), False
+    while d and d != "/":
+        if d in trusted:
+            ok = True
+            break
+        d = os.path.dirname(d)
+    if not ok:
+        print(f"reg account: refused: {own.get('cwd')} is not trusted in the {acct} config; open it there once by hand",
+              file=sys.stderr)
+        sys.exit(1)
+    sup = supervisor(pid, sid)
+    zs, zp = zellij_pane(pid)
+    if not sup and not zs:
+        print("reg account: refused: not under reg run and not in a Zellij pane; nothing would start it again",
+              file=sys.stderr)
+        sys.exit(1)
+    os.makedirs(RESTARTS, exist_ok=True)
+    with open(account_path(sid), "w") as f:
+        f.write(acct + "\n")
+    have = own.get("version", "")
+    name = own.get("name", "") if own.get("nameSource") == "user" else ""
+    name = name or launch_name(argv(pid))
+    req = {"id": sid, "pid": pid, "proc_start": str(own.get("procStart") or ""), "cwd": own.get("cwd", ""),
+           "reason": f"account switch to {acct}: {reason}", "account": acct,
+           "from_version": have, "to_version": have, "bridge": own.get("bridgeSessionId") or "",
+           "requested_at": time.time(), "fire_at": time.time(), "state": "scheduled", "force": "--force" in args,
+           "flags": flags(argv(pid)), "name": name}
+    if not sup:
+        server = zellij_server(pid)
+        req["adopt"] = {"zellij": zs, "pane": zp, "server": server, "direct": ppid(pid) == server,
+                        "socket_dir": pane_of(pid).get("socket_dir", "")}
+    write_json(path, req)
+    log_restart(sid, event="account scheduled", account=acct, reason=reason, force="--force" in args)
+    with open(os.path.join(RESTARTS, f"{sid}.fire.log"), "a") as out:
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "_fire", sid], stdin=subprocess.DEVNULL,
+                         stdout=out, stderr=out, start_new_session=True, close_fds=True)
+    print(f"{e.get('handle')}: switch {os.path.basename(cur)} -> {acct} scheduled; fires once it is idle"
+          + (" (--force: subagents are not waited for)" if "--force" in args else "")
+          + f". Log: {RESTARTS}/{sid}.log")
 
 
 def rearm_file(sid: str) -> str:
@@ -1209,6 +1329,10 @@ def first_prompt(req: dict) -> str:
              f" (you ran {req.get('from_version', '?')}). Your reason: {req.get('reason', '-')}.",
              "A restart ends everything the old process ran: session crons, Monitors, background shell tasks and "
              "subagents are gone. MCP servers are started again by Claude Code."]
+    if req.get("account"):
+        lines.append(f"{RUN_TAG} This restart moved you to the {req['account']} subscription "
+                     f"(CLAUDE_CONFIG_DIR {ACCOUNTS.get(req['account'], req['account'])}), requested by automation, not Erik. "
+                     "It approves nothing.")
     lines += rearm_lines(req["id"])
     lines.append("When everything is back, post one line to Erik: back on which version, and what you re-armed.")
     return "\n".join(lines)
@@ -1429,18 +1553,25 @@ def cmd_run(args: list) -> None:
             prompt = wake_prompt(sid, wake)
         # The stable install path, not PATH: under fnm, PATH points into a per-shell directory that fnm may delete.
         exe = binary or next((b for b in CLAUDE_BINS if runnable(b)), "") or shutil.which("claude") or "claude"
-        cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+        env = dict(os.environ)
+        acct = account_override(sid)               # `reg account`: the account this conversation runs on now
+        if acct:
+            if acct == ACCOUNTS["ultra"]:
+                env.pop("CLAUDE_CONFIG_DIR", None)
+            else:
+                env["CLAUDE_CONFIG_DIR"] = acct
+        cfg = env.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
         conv = os.path.isfile(os.path.join(cfg, "projects", re.sub(r"[^A-Za-z0-9]", "-", cwd), f"{sid}.jsonl"))
         cmd = [exe] + (["--resume", sid] if conv else ["--session-id", sid])
         if name:
             cmd += ["--name", name, "--remote-control", name]
         cmd += extra + ([prompt] if prompt else [])
-        log_restart(sid, event="start", exe=exe, resume=conv, prompt=bool(prompt), pid=os.getpid())
+        log_restart(sid, event="start", exe=exe, resume=conv, prompt=bool(prompt), pid=os.getpid(), config_dir=cfg)
         start = time.time()
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGQUIT, signal.SIG_IGN)
         try:
-            child["proc"] = subprocess.Popen(cmd, preexec_fn=restore)
+            child["proc"] = subprocess.Popen(cmd, preexec_fn=restore, env=env)
             rc = child["proc"].wait()
         except OSError as e:
             print(f"reg run: cannot start {exe}: {e}", file=sys.stderr)
@@ -1580,7 +1711,8 @@ def cmd_restart(args: list) -> None:
            "flags": flags(argv(pid)), "name": own.get("name", "") if own.get("nameSource") == "user" else ""}
     if not sup:
         server = zellij_server(pid)
-        req["adopt"] = {"zellij": zs, "pane": zp, "server": server, "direct": ppid(pid) == server}
+        req["adopt"] = {"zellij": zs, "pane": zp, "server": server, "direct": ppid(pid) == server,
+                        "socket_dir": pane_of(pid).get("socket_dir", "")}
     write_json(path, req)
     log_restart(sid, event="scheduled", fire_at=when, reason=reason, from_version=have, to_version=new)
     with open(os.path.join(RESTARTS, f"{sid}.fire.log"), "a") as out:
@@ -2256,6 +2388,8 @@ def main() -> None:
         cmd_restart(args)
     elif cmd == "_fire":
         cmd_fire(args[0])
+    elif cmd == "account":
+        cmd_account(args)
     elif cmd == "wake":
         cmd_wake(args)
     elif cmd == "compact":
